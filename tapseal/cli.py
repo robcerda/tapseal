@@ -6,7 +6,7 @@
   tapseal store [BLOB]         save a tsv1 vault blob (arg or stdin) under its name
   tapseal link NAME            issue a signed one time unlock request; print the URL
                                (if uncertified, the link also certifies this identity)
-  tapseal receive [TSD]        open a tsd1 delivery, or tsc1~tsd1 (stdin preferred), into tmpfs
+  tapseal receive [TSD]        open a tsd2/tsd1 delivery, or tsc1~tsd (stdin preferred), into tmpfs
   tapseal status               identity, certificate, and live secrets
   tapseal lock [NAME]          delete live secret(s) now
   tapseal sweep [--loop N]     delete expired secrets, request keys, and certificate
@@ -101,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
             print("certificate: " + (f"valid until {fmt_time(s['cert_exp'])}" if s["cert_exp"] else "none"))
             if s["page_key"]:
                 print(f"page key: {core.fingerprint(core.b64d(s['page_key']))}")
+            print("post-quantum: " + ("offered (ML-KEM-768 hybrid)" if s["pq"]
+                                      else "unavailable (pip install -U 'cryptography>=51')")
+                  + (", required" if s["pq_required"] else ""))
             rows = core.live()
             names = {n for n, _ in rows}
             for name, exp in rows:

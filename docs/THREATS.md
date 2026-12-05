@@ -25,7 +25,7 @@ does not prevent it.
 |---|---|
 | Vault blobs | Useless: no key on the host opens them |
 | Pinned page public key | Public by design |
-| Chat history and agent logs with every link and `tsd1` ever pasted | Useless. Request keys lived only in RAM and were deleted |
+| Chat history and agent logs with every link and `tsd1`/`tsd2` ever pasted | Useless. Request keys lived only in RAM and were deleted. A future quantum computer could open saved `tsd1` deliveries, but not `tsd2` (see below) |
 | The VM identity key | Not on disk. It lives in RAM and is regenerated after every reboot |
 
 **Memory images break this.** A snapshot, a hibernation image, or swapped
@@ -204,6 +204,29 @@ files remain in git history.
 Old blobs in the host's backups still open with the old vault key. If a lost
 key's PIN or the old paper key may be in someone else's hands, re-issue the
 underlying secrets too.
+
+## Quantum computers
+
+A large enough quantum computer would break P-256. Someone who saves your chat
+logs today could open them once such a machine exists ("store now, decrypt
+later"). Here is where that leaves tapseal:
+
+- **Sealed blobs, keyrings, the paper key:** not affected. They use only
+  symmetric cryptography (AES-256, SHA-256, the PRF inside your security key).
+- **Deliveries pasted into chat:**
+  - `tsd2` uses ML-KEM-768 together with P-256. Opening it needs both broken.
+  - `tsd1` uses P-256 only. A saved copy would open on such a machine, and a
+    static secret inside it would still work if you had not rotated it.
+- **Signatures** (certificates, requests, deliveries, handoffs) are P-256
+  ECDSA. Forging one needs a quantum computer during the attack. A recording
+  made today does not help.
+
+The page uses ML-KEM only when your browser's WebCrypto provides it. It loads
+no third party code for it, and it says which kind of delivery you are about
+to send. The VM offers ML-KEM when its `cryptography` package has it (51 or
+later from PyPI; `tapseal status` shows this). Set `TAPSEAL_REQUIRE_PQ=1` on
+the VM to refuse `tsd1`. Until your browser supports ML-KEM, that also means
+you cannot unlock at all.
 
 ## Not addressed
 
