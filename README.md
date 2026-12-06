@@ -144,6 +144,12 @@ persistent shell and home directory, a tmpfs such as `/dev/shm`, cron or a
 process supervisor, and Python 3.10 or newer. Many hosted agents reset their
 sandbox between sessions; those cannot run tapseal.
 
+**Post-quantum.** Sealed secrets use only symmetric cryptography. Deliveries
+use hybrid ML-KEM-768 + P-256 when your browser's WebCrypto has ML-KEM and the
+agent's `cryptography` is 51 or later. Otherwise they use P-256 only, and the
+page says so before you deliver. Details in
+[docs/THREATS.md](docs/THREATS.md#quantum-computers).
+
 **Status.** Not independently audited. The formats are versioned and specified
 in [docs/SPEC.md](docs/SPEC.md).
 

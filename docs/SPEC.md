@@ -13,6 +13,7 @@ Normative. The reference implementations are `site/core.js` (page) and
 | `GCM(k, iv, pt, aad)` | AES-256-GCM, 12 byte random IV, 16 byte tag appended to the ciphertext |
 | `SIG(key, msg)` | ECDSA P-256 with SHA-256, IEEE P1363 encoding (r ‖ s, exactly 64 bytes) |
 | Public keys | P-256 uncompressed SEC1 points (65 bytes, leading `0x04`) |
+| `KEM` | ML-KEM-768 (FIPS 203). Encapsulation key 1184 bytes, ciphertext 1088 bytes, shared secret 32 bytes |
 | Names | `^[a-z0-9_-]{1,64}$`, matched against the whole string |
 | Request ids | `^[A-Za-z0-9_-]{22}$` (16 random bytes) |
 | Times | integer Unix seconds |
@@ -27,6 +28,7 @@ Normative. The reference implementations are `site/core.js` (page) and
 | Page key, ECDSA P-256 | Private half sealed under `K` in `config.json`. Public half in `config.json` and pinned on the VM | Signs VM certificates and every delivery |
 | VM identity, ECDSA P-256 | VM RAM only, regenerated after every reboot | Signs unlock requests |
 | Request key, ECDH P-256 | VM RAM, one per request | Receives one delivery, then deleted |
+| Request KEM key, ML-KEM-768 | VM RAM, one per request, stored as its 64 byte seed | Post-quantum half of a hybrid delivery, deleted with the request key |
 
 The VM's disk holds sealed blobs and the pinned page public key. Neither can
 sign or decrypt anything.
@@ -196,12 +198,17 @@ device.
 
 ```
 tsr1.<h>.<b64 sig>
-h   = b64(json({ v: 1, rid, name, epk: b64(request public point), exp }))
+h   = b64(json({ v: 1, rid, name, epk: b64(request public point), kpk?: b64(KEM encapsulation key), exp }))
 sig = SIG(VM identity, "tsr1." + h)
 ```
 
+**`kpk`** is present when the VM's crypto library has ML-KEM-768. It is
+covered by the signature like every other field. A page that cannot use it
+(an older page, or a browser without ML-KEM) ignores it and delivers `tsd1`. A
+page must refuse a request whose `kpk` is present but not 1184 bytes.
+
 **On the VM:**
-- The request's private key, `name` and `exp` are stored in RAM.
+- The request's private keys, `name` and `exp` are stored in RAM.
 - That key is deleted once a delivery for `rid` decrypts, or at `exp`.
 - `exp` is at most 900 seconds out.
 
@@ -246,7 +253,24 @@ identity and unlocks.
 rules, then the delivery under the delivery rules. The certificate is checked
 first because, on a VM with nothing pinned yet, it is what pins the page key.
 
-## Delivery: `tsd1`
+## Delivery: `tsd2` (hybrid) and `tsd1` (classical)
+
+The page delivers `tsd2` when the request carries `kpk` and the browser's
+WebCrypto implements ML-KEM-768 natively; otherwise `tsd1`. No third party
+code supplies ML-KEM. The page tells the user which one it is about to send.
+
+```
+tsd2.<h>.<b64 epk>.<b64 kct>.<b64 iv>.<b64 ct>.<b64 sig>
+h          = b64(json({ v: 2, rid, name, kind, exp }))
+ss_ec      = ECDH(page ephemeral private, request public point)
+ss_pq, kct = KEM.Encaps(kpk)
+k          = HKDF(ss_pq ‖ ss_ec, "tapseal-v2 delivery", salt = epk ‖ request public point ‖ kct ‖ kpk)
+ct         = GCM(k, iv, payload, aad = "tsd2." + h)
+sig        = SIG(page key, "tsd2.<h>.<epk>.<kct>.<iv>.<ct>")
+```
+
+Opening `tsd2` needs both shared secrets, so it stays sealed unless P-256 and
+ML-KEM-768 are both broken. The salt binds both transcripts.
 
 ```
 tsd1.<h>.<b64 epk>.<b64 iv>.<b64 ct>.<b64 sig>
@@ -263,15 +287,23 @@ shape. The refresh token never leaves the page.
 **The VM must:**
 1. Verify `sig` under the pinned page key **before anything else**. An
    unsigned or forged delivery must not consume the request.
-2. Find the request key for `rid`. Refuse if there is none, or it has expired.
-3. Decrypt `ct`, then delete the request key regardless of what follows.
-4. Refuse unless all of these hold:
-   - `v == 1`;
+2. If `TAPSEAL_REQUIRE_PQ=1`, refuse a `tsd1` without consuming the request.
+3. Find the request key for `rid`. Refuse if there is none, or it has expired.
+   Refuse a `tsd2` whose request offered no `kpk`.
+4. Decrypt `ct`, then delete the request keys regardless of what follows.
+5. Refuse unless all of these hold:
+   - `v == 2` for `tsd2`, `v == 1` for `tsd1`;
    - `name` equals the request's name;
    - `kind` equals the stored blob's kind;
    - `now < exp <= now + cap + SKEW`, where `cap` is the blob's `ttl` for
      `file` and 3600 for `google`, never more than 7 days.
-5. Write the payload to RAM at `<shm>/<name>` with mode 0600 and mtime = `exp`.
+6. Write the payload to RAM at `<shm>/<name>` with mode 0600 and mtime = `exp`.
+
+**Downgrade.** Only the page chooses `tsd1`, and it signs that choice, so
+someone on the chat cannot strip the post-quantum half from a delivery.
+`TAPSEAL_REQUIRE_PQ=1` on the VM refuses classical deliveries outright.
+When it is set, `tapseal link` also refuses to issue a request that has no
+`kpk`.
 
 ## Bundle: `tsb1`
 
@@ -343,6 +375,16 @@ tmpfs before it consumes anything.
   certificate and live secrets. Treat those as live.
 - **Seeing a link is not enough to forge a delivery.** Deliveries carry the
   page key's signature.
+- **Quantum computers.** At rest, everything is symmetric: AES-256-GCM,
+  HKDF-SHA-256, and the WebAuthn PRF (an HMAC inside the authenticator).
+  Blobs, keyrings and the paper key are not exposed to a quantum computer,
+  now or later. The exposure is the key exchange of past deliveries in chat
+  logs, because "store now, decrypt later" applies to them:
+  - `tsd2` needs ML-KEM-768 broken as well as P-256.
+  - `tsd1` falls to a future quantum computer that can break P-256.
+
+  The signatures (ECDSA P-256) are not post-quantum. Forging one takes a
+  quantum computer at the time of the attack, not a recording made today.
 - **Root on the live VM** can read live secrets, and use the identity while its
   certificate is valid. That is the accepted ceiling.
 - **Whoever controls the chat** between the user and the agent can act as the

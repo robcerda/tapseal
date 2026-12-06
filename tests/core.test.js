@@ -163,6 +163,13 @@ async function deliverAll(dir) {
   ok(await rejects(C.deliver(req, signer, { name: 'monarch', kind: 'file', exp: now + 60, payload: 'x' })),
     'cannot deliver a different secret against a request');
 
+  // post-quantum: the VM offers ML-KEM-768, and this runtime's WebCrypto has it
+  ok(typeof req.kpk === 'string' && C.b64d(req.kpk).length === 1184, 'request offers an ML-KEM-768 key');
+  ok(await C.pqSupported() && await C.deliversPQ(req), 'WebCrypto ML-KEM-768 detected');
+  ok(!(await C.deliversPQ({ ...req, kpk: undefined })), 'a request without kpk gets a classical delivery');
+  ok(await rejects(C.verifyRequest(cert.vmKey, ['tsr1', enc({ ...dec(rp[1]), kpk: C.b64e(C.rand(1184)) }), rp[2]].join('.'))),
+    'request with a swapped ML-KEM key fails signature');
+
   // google minting (fetch stubbed): refresh token must not appear in payload
   const gdata = JSON.stringify({ refresh_token: '1//LONG-LIVED', client_id: 'cid', client_secret: 'csec', scopes: ['s'] });
   const fakeFetch = async () => ({ ok: true, json: async () => ({ access_token: 'ya29.short', expires_in: 3599 }) });
@@ -183,7 +190,21 @@ async function deliverAll(dir) {
   write('combined.tsd', freshCert + '~'
     + await C.deliver(await r('combined'), signer, { name: 'oura', kind: 'file', exp: now + 600, payload: 'combined' }));
   const tamper = (await C.deliver(await r('tamper'), signer, { name: 'oura', kind: 'file', exp: now + 600, payload: 'x' })).split('.');
-  write('tampered.tsd', ['tsd1', enc({ ...dec(tamper[1]), exp: now + 900 }), ...tamper.slice(2)].join('.'));
+  ok(tamper[0] === 'tsd2' && tamper.length === 7, 'default delivery is hybrid tsd2');
+  write('tampered.tsd', [tamper[0], enc({ ...dec(tamper[1]), exp: now + 900 }), ...tamper.slice(2)].join('.'));
+
+  // Classical fallback (browser without ML-KEM), and the VM's TAPSEAL_REQUIRE_PQ policy.
+  const classical = await C.deliver(await r('classical'), signer, { name: 'oura', kind: 'file', exp: now + 600, payload: 'classical' }, { pq: false });
+  ok(classical.startsWith('tsd1.') && classical.split('.').length === 6, 'pq: false gives a classical tsd1');
+  write('classical.tsd', classical);
+  write('strict_classical.tsd', await C.deliver(await r('strict'), signer, { name: 'oura', kind: 'file', exp: now + 600, payload: 'nope' }, { pq: false }));
+  write('strict_pq.tsd', await C.deliver(await r('strict'), signer, { name: 'oura', kind: 'file', exp: now + 600, payload: 'strict' }));
+  // A signed delivery whose ML-KEM ciphertext was swapped: ML-KEM's implicit rejection yields
+  // a different key, so it must fail to open (the signature here is the real page key's).
+  const kp = (await C.deliver(await r('kct'), signer, { name: 'oura', kind: 'file', exp: now + 600, payload: 'x' })).split('.');
+  kp[3] = C.b64e(C.rand(1088));
+  const kbody = kp.slice(0, 6).join('.');
+  write('bad_kct.tsd', kbody + '.' + C.b64e(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signer, new TextEncoder().encode(kbody))));
 
   // An attacker who saw the link: ECDH to the public request key works, but they cannot sign as the page.
   const attacker = await C.openPageKey(new Uint8Array(32).fill(7), (await C.newPageKey(new Uint8Array(32).fill(7))).pageSeal);

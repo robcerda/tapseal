@@ -47,7 +47,8 @@ class Interop(unittest.TestCase):
 
         reqs = {k: core.make_request(n) for k, n in [
             ("good", "oura"), ("wrapped", "oura"), ("expired", "oura"), ("over_ttl", "oura"), ("kind", "oura"),
-            ("google", "google-agent"), ("tamper", "oura"), ("forge", "oura"), ("combined", "oura")]}
+            ("google", "google-agent"), ("tamper", "oura"), ("forge", "oura"), ("combined", "oura"),
+            ("classical", "oura"), ("strict", "oura"), ("kct", "oura")]}
         # A request with a 10 year lifetime, signed by the real identity: the page must refuse it.
         h = core.b64e(json.dumps({"v": 1, "rid": "A" * 22, "name": "oura", "epk": cls.pub,
                                   "exp": int(time.time()) + 10 * 365 * 86400}).encode())
@@ -88,6 +89,37 @@ class Interop(unittest.TestCase):
         self.assertEqual(core.receive(self.read("honest_after_forge.tsd"))[0], "oura")
         self.assertEqual(self.shm("oura").read_text(), "honest")
 
+    def test_hybrid_delivery_is_the_default(self):
+        self.assertTrue(core.pq_available(), "these tests need cryptography with ML-KEM (>=51)")
+        self.assertTrue(self.read("good.tsd").startswith("tsd2."))
+
+    def test_classical_delivery_still_opens(self):
+        self.assertEqual(core.receive(self.read("classical.tsd"))[0], "oura")
+        self.assertEqual(self.shm("oura").read_text(), "classical")
+
+    def test_require_pq_refuses_classical_without_consuming(self):
+        os.environ["TAPSEAL_REQUIRE_PQ"] = "1"
+        try:
+            with self.assertRaisesRegex(core.TapsealError, "TAPSEAL_REQUIRE_PQ"):
+                core.receive(self.read("strict_classical.tsd"))
+            core.receive(self.read("strict_pq.tsd"))  # the request survived the refusal
+            self.assertEqual(self.shm("oura").read_text(), "strict")
+        finally:
+            del os.environ["TAPSEAL_REQUIRE_PQ"]
+
+    def test_swapped_kem_ciphertext_does_not_open(self):
+        with self.assertRaisesRegex(core.TapsealError, "did not open"):
+            core.receive(self.read("bad_kct.tsd"))
+
+    def test_without_mlkem_requests_are_classical(self):
+        from unittest import mock
+        with mock.patch.object(core, "mlkem", None):
+            req = core.make_request("oura")
+            self.assertNotIn("kpk", core.json_part(req.split(".")[1]))
+            with mock.patch.dict(os.environ, {"TAPSEAL_REQUIRE_PQ": "1"}):
+                with self.assertRaisesRegex(core.TapsealError, "no ML-KEM"):
+                    core.make_request("oura")
+
     def test_google_token_only(self):
         core.receive(self.read("google.tsd"))
         self.assertNotIn("LONG-LIVED", self.shm("google-agent").read_text())
@@ -108,7 +140,8 @@ class Interop(unittest.TestCase):
             core.receive(self.read("tampered.tsd"))
 
     def test_garbage_is_a_clean_error(self):
-        for junk in ["", "tsd1.!!!.a.b.c.d", "tsd1.e30.a.b.c.d", "hello", "tsc1.e30.x", "tsb1.!!"]:
+        for junk in ["", "tsd1.!!!.a.b.c.d", "tsd1.e30.a.b.c.d", "tsd2.e30.a.b.c.d.e", "tsd2.e30.a.b.c.d",
+                     "hello", "tsc1.e30.x", "tsb1.!!"]:
             with self.assertRaises(core.TapsealError):
                 core.receive(junk)
 

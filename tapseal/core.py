@@ -4,7 +4,7 @@ On disk (TAPSEAL_HOME): sealed vault blobs, and the pinned public page key.
 In RAM (TAPSEAL_SHM, must be tmpfs):
   identity.pem   VM identity signing key, regenerated after every reboot
   identity.cert  the user's certificate for it, made with one tap on the unlock page
-  .requests/     one time ECDH keys, deleted on receipt or after 15 minutes
+  .requests/     one time ECDH and ML-KEM-768 keys, deleted on receipt or after 15 minutes
   <name>         live secrets, deleted at expiry
 
 Formats are specified in docs/SPEC.md.
@@ -30,6 +30,12 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+try:  # ML-KEM needs cryptography built against a library that has it (the PyPI wheels do from 51).
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+    mlkem.MLKEM768PrivateKey.generate()
+except Exception:  # ImportError, UnsupportedAlgorithm, or an older API
+    mlkem = None
+
 NAME_RE = re.compile(r"[a-z0-9_-]{1,64}")
 RID_RE = re.compile(r"[A-Za-z0-9_-]{22}")
 TMP_RE = re.compile(r"[A-Za-z0-9_.-]+\.[0-9a-f]{8}\.tmp")
@@ -40,6 +46,18 @@ REQUEST_TTL = 900
 SKEW = 120
 TMP_GRACE = 60
 RAM_FS = {"tmpfs", "ramfs"}
+KPK_LEN = 1184  # ML-KEM-768 encapsulation key
+KCT_LEN = 1088  # ML-KEM-768 ciphertext
+
+
+def pq_available() -> bool:
+    """Whether this host can offer the post-quantum half of a hybrid delivery."""
+    return mlkem is not None
+
+
+def pq_required() -> bool:
+    """TAPSEAL_REQUIRE_PQ=1 refuses classical (tsd1) deliveries."""
+    return os.environ.get("TAPSEAL_REQUIRE_PQ") == "1"
 
 
 class TapsealError(Exception):
@@ -364,6 +382,9 @@ def make_request(name: str, ttl: int = REQUEST_TTL) -> str:
     P = paths()
     ram_dir()
     private_dir(P.requests)
+    if pq_required() and not pq_available():
+        raise TapsealError("TAPSEAL_REQUIRE_PQ=1 but this cryptography build has no ML-KEM. "
+                           "Upgrade it: pip install -U 'cryptography>=51'")
     eph = ec.generate_private_key(ec.SECP256R1())
     rid = b64e(secrets.token_bytes(16))
     exp = int(time.time()) + ttl
@@ -373,9 +394,15 @@ def make_request(name: str, ttl: int = REQUEST_TTL) -> str:
         "key": eph.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                  serialization.NoEncryption()).decode(),
     }
+    header = {"v": 1, "rid": rid, "name": name, "epk": b64e(raw_point(eph.public_key())), "exp": exp}
+    if pq_available():
+        # Post-quantum half of a hybrid delivery. A page that cannot use it ignores it and
+        # delivers tsd1 (P-256 only); a page that can delivers tsd2. See docs/SPEC.md.
+        kem = mlkem.MLKEM768PrivateKey.generate()
+        record["kem"] = b64e(kem.private_bytes_raw())
+        header["kpk"] = b64e(kem.public_key().public_bytes_raw())
     write_private(P.requests / f"{rid}.json", json.dumps(record).encode(), mtime=exp)
-    h = b64e(json.dumps({"v": 1, "rid": rid, "name": name, "epk": b64e(raw_point(eph.public_key())),
-                         "exp": exp}, separators=(",", ":")).encode())
+    h = b64e(json.dumps(header, separators=(",", ":")).encode())
     return f"tsr1.{h}.{b64e(sign(identity, f'tsr1.{h}'.encode()))}"
 
 
@@ -398,15 +425,22 @@ def link(name: str, url: str | None = None, ttl: int = REQUEST_TTL) -> str:
 # ---------- deliveries ----------
 
 def receive(text: str) -> tuple[str, int]:
+    """Open a delivery: tsd2 (hybrid P-256 + ML-KEM-768) or tsd1 (P-256 only)."""
     ram_dir()  # before anything is consumed: a misconfigured host must not eat the delivery
-    p = split(text, "tsd1", 6)
+    prefix = clean(text)[:5]
+    pq = prefix == "tsd2."
+    p = split(text, "tsd2", 7) if pq else split(text, "tsd1", 6)
     h = p[1]
     page_key = pinned_page_key()
     if not page_key:
         raise TapsealError("no page key pinned yet; the user must certify this VM first")
-    if not verify(load_point(page_key), p[5], ".".join(p[:5]).encode()):
+    if not verify(load_point(page_key), p[-1], ".".join(p[:-1]).encode()):
         raise TapsealError("delivery is not signed by the user's page key. Refusing it, "
                            "and treat whoever supplied it as hostile.")
+    if not pq and pq_required():
+        # Signed by the page, so this is the user's browser lacking ML-KEM, not an attacker.
+        raise TapsealError("delivery is classical (tsd1) and TAPSEAL_REQUIRE_PQ=1. The request is still open: "
+                           "ask the user to unlock from a browser with ML-KEM support, or unset TAPSEAL_REQUIRE_PQ.")
 
     rid = json_part(h).get("rid", "")
     if not isinstance(rid, str) or not RID_RE.fullmatch(rid):
@@ -423,22 +457,37 @@ def receive(text: str) -> tuple[str, int]:
         req_path.unlink(missing_ok=True)
         raise TapsealError("the unlock request expired before delivery. Send a new link.")
 
+    if pq and "kem" not in req:
+        raise TapsealError("hybrid delivery for a request that offered no ML-KEM key. Send a new link.")
+
     priv = serialization.load_pem_private_key(req["key"].encode(), password=None)
     mine = raw_point(priv.public_key())
-    epk_raw, iv, ct = b64d(p[2]), b64d(p[3]), b64d(p[4])
     try:
+        if pq:
+            epk_raw, kct, iv, ct = b64d(p[2]), b64d(p[3]), b64d(p[4]), b64d(p[5])
+            if len(kct) != KCT_LEN:
+                raise ValueError
+            kem = mlkem.MLKEM768PrivateKey.from_seed_bytes(b64d(req["kem"]))
+            ss_pq = kem.decapsulate(kct)
+            kpk = kem.public_key().public_bytes_raw()
+        else:
+            epk_raw, iv, ct = b64d(p[2]), b64d(p[3]), b64d(p[4])
         epk = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), epk_raw)
         shared = priv.exchange(ec.ECDH(), epk)
-        key = HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_raw + mine,
-                   info=b"tapseal-v1 delivery").derive(shared)
-        payload = AESGCM(key).decrypt(iv, ct, f"tsd1.{h}".encode())
+        if pq:
+            key = HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_raw + mine + kct + kpk,
+                       info=b"tapseal-v2 delivery").derive(ss_pq + shared)
+        else:
+            key = HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_raw + mine,
+                       info=b"tapseal-v1 delivery").derive(shared)
+        payload = AESGCM(key).decrypt(iv, ct, f"{p[0]}.{h}".encode())
     except Exception:
         raise TapsealError("delivery did not open: corrupted or altered") from None
     req_path.unlink(missing_ok=True)  # one time, whatever happens next: forward secrecy and no replay
 
     header = json_part(h)  # authenticated via AAD and the page signature from here on
     name, kind, exp = header.get("name"), header.get("kind"), header.get("exp")
-    if header.get("v") != 1 or name != req["name"] or not isinstance(exp, int):
+    if header.get("v") != (2 if pq else 1) or name != req["name"] or not isinstance(exp, int):
         raise TapsealError("delivery header does not match its request")
     blob = stored_header(name)
     if kind != blob.get("kind"):
@@ -522,7 +571,8 @@ def sweep() -> list[str]:
 
 def status() -> dict:
     P = paths()
-    info = {"identity": P.identity.exists(), "cert_exp": None, "cert_sub": None, "page_key": pinned_page_key()}
+    info = {"identity": P.identity.exists(), "cert_exp": None, "cert_sub": None, "page_key": pinned_page_key(),
+            "pq": pq_available(), "pq_required": pq_required()}
     if P.cert.exists():
         try:
             h = json_part(P.cert.read_text().split(".")[1])

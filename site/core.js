@@ -10,8 +10,11 @@
  * Vault:    tsv1.<h>.<iv>.<ct>        AES-256-GCM under HKDF(K, "tapseal-v1 vault")
  * Cert:     tsc1.<h>.<sig>            page key vouches for a VM identity key (kept in VM RAM),
  *                                     optionally under an agent label (sub) that revocation can target
- * Request:  tsr1.<h>.<sig>            VM identity signs a one time ECDH key, valid 15 minutes
- * Delivery: tsd1.<h>.<epk>.<iv>.<ct>.<sig>   ECDH to the request key, signed by the page key
+ * Request:  tsr1.<h>.<sig>            VM identity signs a one time ECDH key (and, optionally, an
+ *                                     ML-KEM-768 key), valid 15 minutes
+ * Delivery: tsd2.<h>.<epk>.<kct>.<iv>.<ct>.<sig>   hybrid ECDH + ML-KEM-768, signed by the page key,
+ *           when the request offers ML-KEM and this browser's WebCrypto has it; otherwise
+ *           tsd1.<h>.<epk>.<iv>.<ct>.<sig>         ECDH only
  * Bundle:   tsb1.<b64 json [tsv1...]> all blobs, exported by the VM for a rotation
  * Handoff:  tsk1.<h>.<sig>            rotation package signed by the OLD page key: new page key
  *                                     and re-sealed blobs. The VM repins only with this.
@@ -28,6 +31,8 @@
   const SKEW = 120;                 // tolerated clock difference between device and VM
   const ECDSA = { name: 'ECDSA', hash: 'SHA-256' };
   const P256 = { name: 'ECDSA', namedCurve: 'P-256' };
+  const MLKEM = { name: 'ML-KEM-768' };
+  const KPK_LEN = 1184;             // ML-KEM-768 encapsulation key
 
   function b64e(u8) {
     if (u8 instanceof ArrayBuffer) u8 = new Uint8Array(u8);
@@ -283,6 +288,9 @@
       throw new Error('Malformed unlock request.');
     }
     p256Raw(h.epk, 'Request key');
+    if (h.kpk !== undefined && (typeof h.kpk !== 'string' || b64d(h.kpk).length !== KPK_LEN)) {
+      throw new Error('Malformed unlock request.');
+    }
     if (h.exp <= t) throw new Error('This unlock request expired. Ask the agent for a new link.');
     if (h.exp > t + REQUEST_MAX + SKEW) throw new Error('This unlock request claims too long a lifetime. Do not unlock it.');
     return h;
@@ -290,22 +298,68 @@
 
   // ---------- delivery to the VM ----------
 
-  async function deliver(request, pagePriv, { name, kind, exp, payload }) {
+  const cat = (...arrs) => {
+    const out = new Uint8Array(arrs.reduce((n, a) => n + a.length, 0));
+    let o = 0;
+    for (const a of arrs) { out.set(a, o); o += a.length; }
+    return out;
+  };
+
+  // Whether this browser's WebCrypto has ML-KEM-768 (WICG "Modern Algorithms"). Native only:
+  // no third party code is loaded for it. Resolves once, to true or false.
+  let pqProbe = null;
+  function pqSupported() {
+    if (!pqProbe) {
+      pqProbe = (async () => {
+        try {
+          const kp = await subtle.generateKey(MLKEM, true, ['encapsulateBits', 'decapsulateBits']);
+          const pub = await subtle.exportKey('raw-public', kp.publicKey);
+          const k = await subtle.importKey('raw-public', pub, MLKEM, false, ['encapsulateBits']);
+          const r = await subtle.encapsulateBits(MLKEM, k);
+          return r.sharedKey.byteLength === 32;
+        } catch { return false; }
+      })();
+    }
+    return pqProbe;
+  }
+
+  // Whether deliver() will use the hybrid tsd2 for this request.
+  async function deliversPQ(request) {
+    return typeof request.kpk === 'string' && await pqSupported();
+  }
+
+  // opts.pq = false forces a classical tsd1 (tests). Returns the tsd2 or tsd1 string.
+  async function deliver(request, pagePriv, { name, kind, exp, payload }, opts = {}) {
     if (!NAME_RE.test(name)) throw new Error('bad name');
     if (name !== request.name) throw new Error('Delivery name does not match the request.');
+    const pq = opts.pq !== false && await deliversPQ(request);
     const reqRaw = p256Raw(request.epk, 'Request key');
     const reqKey = await subtle.importKey('raw', reqRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
     const eph = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
     const epk = new Uint8Array(await subtle.exportKey('raw', eph.publicKey));
     const shared = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: reqKey }, eph.privateKey, 256));
-    const salt = new Uint8Array(epk.length + reqRaw.length);
-    salt.set(epk, 0);
-    salt.set(reqRaw, epk.length);
-    const key = await aesKey(shared, 'tapseal-v1 delivery', salt);
+    let key, kct, kpk, ssPq;
+    if (pq) {
+      // Hybrid: an attacker must break both P-256 and ML-KEM-768 to open the delivery. The salt
+      // binds both ephemeral transcripts. See docs/SPEC.md, "Delivery: tsd2".
+      kpk = b64d(request.kpk);
+      if (kpk.length !== KPK_LEN) throw new Error('Malformed unlock request.');
+      const r = await subtle.encapsulateBits(MLKEM, await subtle.importKey('raw-public', kpk, MLKEM, false, ['encapsulateBits']));
+      ssPq = new Uint8Array(r.sharedKey);
+      kct = new Uint8Array(r.ciphertext);
+      const ikm = cat(ssPq, shared);
+      key = await aesKey(ikm, 'tapseal-v2 delivery', cat(epk, reqRaw, kct, kpk));
+      ikm.fill(0); ssPq.fill(0);
+    } else {
+      key = await aesKey(shared, 'tapseal-v1 delivery', cat(epk, reqRaw));
+    }
     shared.fill(0);
-    const h = jsonEnc({ v: 1, rid: request.rid, name, kind, exp });
-    const { iv, ct } = await gcmEnc(key, te.encode(payload), te.encode('tsd1.' + h));
-    const body = `tsd1.${h}.${b64e(epk)}.${b64e(iv)}.${b64e(ct)}`;
+    const v = pq ? 2 : 1, prefix = 'tsd' + v;
+    const h = jsonEnc({ v, rid: request.rid, name, kind, exp });
+    const { iv, ct } = await gcmEnc(key, te.encode(payload), te.encode(prefix + '.' + h));
+    const body = pq
+      ? `${prefix}.${h}.${b64e(epk)}.${b64e(kct)}.${b64e(iv)}.${b64e(ct)}`
+      : `${prefix}.${h}.${b64e(epk)}.${b64e(iv)}.${b64e(ct)}`;
     return `${body}.${await sign(pagePriv, body)}`;
   }
 
@@ -377,7 +431,7 @@
     NAME_RE, REQUEST_MAX, CERT_MAX, b64e, b64d, rand, now,
     wrapK, unwrapK, dummyWrap, findWrap, sealMeta, openMeta, newPageKey, openPageKey,
     seal, parseVault, unseal, reseal, makeBundle, parseBundle, handoff, verifyHandoff,
-    certify, verifyCert, verifyRequest, deliver, fingerprint,
+    certify, verifyCert, verifyRequest, deliver, deliversPQ, pqSupported, fingerprint,
     mintGoogle, googlePayload, paperEncode, paperDecode,
   };
 })(globalThis);

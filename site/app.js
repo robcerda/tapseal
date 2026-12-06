@@ -398,6 +398,13 @@
     } else {
       c.append(el('p', {}, 'Google: mints a 1 hour access token here. The refresh token never leaves this page.'));
     }
+    c.append(el('p', { class: 'muted' }, await C.deliversPQ(req)
+      ? 'Quantum resistant: this delivery uses ML-KEM-768 together with P-256.'
+      : typeof req.kpk === 'string'
+        ? 'Not quantum resistant: this browser has no ML-KEM in WebCrypto, so the delivery uses P-256 only. '
+          + 'A future quantum computer could open a copy saved from chat. Use a browser with ML-KEM for long lived secrets.'
+        : 'Not quantum resistant: the VM\'s tapseal does not offer ML-KEM (upgrade it and its cryptography package), '
+          + 'so the delivery uses P-256 only.'));
     const go = el('button', { class: 'primary' }, 'Deliver to VM');
     const cancel = el('button', {}, 'Cancel');
     const out = el('div');
